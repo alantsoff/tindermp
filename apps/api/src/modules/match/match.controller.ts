@@ -272,6 +272,7 @@ export class MatchController {
 
   @Post('photos')
   @UseGuards(MatchAuthGuard)
+  @Throttle({ default: { ttl: 3_600_000, limit: 30 } })
   @UseInterceptors(
     FileInterceptor('file', {
       limits: { fileSize: 5 * 1024 * 1024 },
@@ -308,6 +309,7 @@ export class MatchController {
 
   @Post('matches/:pairId/messages')
   @UseGuards(MatchAuthGuard)
+  @Throttle({ default: { ttl: 60_000, limit: 30 } })
   sendMessage(
     @Req() req: MatchRequest,
     @Param('pairId') pairId: string,

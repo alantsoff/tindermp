@@ -53,12 +53,17 @@ async function adminFetch<T>(
     headers,
   });
   if (!res.ok) {
-    if (res.status === 401 || res.status === 403) {
+    const payload = (await res.json().catch(() => ({}))) as {
+      message?: string | string[];
+    };
+    const message = Array.isArray(payload.message)
+      ? payload.message.join(', ')
+      : payload.message;
+    if (auth && (res.status === 401 || res.status === 403)) {
       clearAdminToken();
       throw new Error('admin_auth_required');
     }
-    const payload = (await res.json().catch(() => ({}))) as { message?: string };
-    throw new Error(payload.message ?? `Request failed: ${res.status}`);
+    throw new Error(message ?? `Request failed: ${res.status}`);
   }
   return res.json() as Promise<T>;
 }

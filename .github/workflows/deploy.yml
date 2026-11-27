@@ -1,49 +1,110 @@
-name: Deploy to prod
+name: Deploy main to production
 
-# Триггеры:
-#  - push в main → авто-деплой
-#  - workflow_dispatch → ручной запуск из UI (для отката / повторного применения)
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      check_only:
+        description: Validate this main revision without deploying
+        type: boolean
+        default: false
+        required: false
 
-# Один деплой одновременно. Если в очередь упало два push'а, первый
-# доезжает до конца, второй стартует уже с актуальным main и не дерётся
-# за PM2/migrate.
+permissions:
+  contents: read
+
 concurrency:
-  group: prod-deploy
+  group: mini-production-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
   deploy:
-    # Self-hosted runner живёт прямо на проде, поэтому SSH из GitHub
-    # не нужен и fail2ban нам не мешает. Лейбл `prod` (см. инструкцию
-    # установки) гарантирует, что job'а пойдёт именно на этот сервер,
-    # а не на github-hosted ubuntu.
-    runs-on: [self-hosted, prod]
-    timeout-minutes: 20
-
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
     steps:
-      - name: Show context
-        run: |
-          echo "Commit:   ${GITHUB_SHA}"
-          echo "Ref:      ${GITHUB_REF}"
-          echo "Actor:    ${GITHUB_ACTOR}"
-          echo "Workdir:  $(pwd)"
-          echo "Hostname: $(hostname)"
+      - name: Check out the event revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
 
-      - name: Run deploy script
-        # Переходим в /var/www/match-app — там лежит репо, там запускается
-        # deploy-pull-build.sh, который делает git pull → install → build →
-        # migrate → pm2 restart → health-check (сам по себе уже идемпотентен).
-        # Если репо в другом месте — смени MATCH_APP_DIR в env runner'а.
+      - name: Send the exact revision to the restricted receiver
+        id: receiver
+        shell: bash
         env:
-          MATCH_APP_DIR: ${{ vars.MATCH_APP_DIR || '/var/www/match-app' }}
-          # PNPM_HOME / PATH могут быть не подхвачены в non-login shell.
-          # Подкидываем стандартные пути для node/pnpm/pm2.
-          PATH: /root/.local/share/pnpm:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          DEPLOY_SHA: ${{ github.sha }}
+          CHECK_ONLY: ${{ inputs.check_only }}
+          DEPLOY_HOST: ${{ vars.MINI_DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ vars.MINI_DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_SSH_KEY: ${{ secrets.MINI_DEPLOY_SSH_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cd "$MATCH_APP_DIR"
-          bash scripts/deploy-pull-build.sh
+          umask 077
+          work_dir="$(mktemp -d "${RUNNER_TEMP}/mini-deploy.XXXXXX")"
+          trap 'rm -rf -- "$work_dir"' EXIT
+
+          [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid revision.' >&2; exit 1; }
+          [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || { echo 'Missing or invalid MINI_DEPLOY_HOST.' >&2; exit 1; }
+          [[ -n "$DEPLOY_SSH_KEY" && -n "$DEPLOY_KNOWN_HOSTS" ]] || { echo 'Missing deployment key or trusted known-hosts configuration.' >&2; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "$DEPLOY_SHA" ]] || { echo 'Checkout revision mismatch.' >&2; exit 1; }
+          current_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          [[ "$current_sha" == "$DEPLOY_SHA" ]] || { echo 'This run is stale; main has a newer revision.' >&2; exit 1; }
+
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$work_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$work_dir/known_hosts"
+          chmod 600 "$work_dir/key" "$work_dir/known_hosts"
+          unset DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS
+          git archive --format=tar.gz --output="$work_dir/source.tar.gz" "$DEPLOY_SHA"
+
+          operation=deploy
+          if [[ "$CHECK_ONLY" == true ]]; then operation=check; fi
+          printf 'operation=%s\n' "$operation" >> "$GITHUB_OUTPUT"
+
+          receiver_status=0
+          ssh -F /dev/null \
+            -i "$work_dir/key" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$work_dir/known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null \
+            -o ConnectTimeout=20 \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=3 \
+            "root@$DEPLOY_HOST" "$operation $DEPLOY_SHA" \
+            < "$work_dir/source.tar.gz" > "$work_dir/receiver-output" 2> "$work_dir/ssh-diagnostics" || receiver_status=$?
+
+          # The forced receiver emits sanitized JSON containing status and
+          # filenames only. SSH diagnostics and credentials remain private.
+          cat "$work_dir/receiver-output"
+          if (( receiver_status != 0 )); then
+            echo 'Production receiver failed; inspect its server-side log.' >&2
+            exit "$receiver_status"
+          fi
+
+      - name: Report deployment result
+        if: always()
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+          DEPLOY_SHA: ${{ github.sha }}
+          DEPLOY_REPOSITORY: ${{ github.repository }}
+          CHECK_ONLY: ${{ inputs.check_only }}
+        run: |
+          set -euo pipefail
+          operation=deploy
+          if [[ "$CHECK_ONLY" == true ]]; then operation=check; fi
+          {
+            printf '### Production %s: %s\n\n' "$operation" "$JOB_STATUS"
+            printf 'Repository: `%s`\n\n' "$DEPLOY_REPOSITORY"
+            printf 'Revision: `%s`\n\n' "$DEPLOY_SHA"
+            if [[ "$JOB_STATUS" == success ]]; then
+              printf 'The restricted production receiver completed the requested operation.\n'
+            else
+              printf 'The requested operation did not complete successfully. Inspect the receiver log on the production server; sanitized receiver status and filenames are printed in the run.\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
